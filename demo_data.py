@@ -33,9 +33,11 @@ import numpy as np
 
 __all__ = [
     "DemoConfig",
+    "FeatureCatalogItem",
     "FeatureSpec",
     "SourceSpec",
     "build_base_keys",
+    "build_default_feature_catalog",
     "build_default_feature_specs",
     "build_default_source_specs",
     "build_demo_meta",
@@ -110,6 +112,21 @@ def sigmoid(x: np.ndarray) -> np.ndarray:
     exp_x = np.exp(x[~pos])
     out[~pos] = exp_x / (1.0 + exp_x)
     return out
+
+
+@dataclass(frozen=True)
+class FeatureCatalogItem:
+    feature_name: str
+    feature_class: Literal["cr", "cons", "traj", "dev", "rule"]
+    dtype: Literal["num", "cat", "bool", "str"]
+    desc: str
+    entity: str
+    metric: str
+    window: str
+    generator_kind: Literal["count", "amount", "rate", "days", "binary", "level", "cat"]
+    risk_direction: Literal["positive", "negative", "mixed", "neutral"]
+    missing_profile: str
+    drift_profile: str
 
 
 @dataclass(frozen=True)
@@ -284,7 +301,200 @@ def make_app_dt(app_ym: int, day: int) -> int:
     return app_ym * 100 + int(day)
 
 
+CATALOG_CLASS_ORDER: tuple[str, ...] = ("cr", "cons", "traj", "dev", "rule")
+
+MISSING_PROFILE_MAP: dict[str, dict[str, float]] = {
+    "cr_default": {"mcar": 0.04, "mar": 0.14, "mnar": 0.10},
+    "cons_default": {"mcar": 0.05, "mar": 0.12, "mnar": 0.08},
+    "traj_default": {"mcar": 0.08, "mar": 0.18, "mnar": 0.06},
+    "dev_default": {"mcar": 0.10, "mar": 0.16, "mnar": 0.05},
+    "rule_default": {"mcar": 0.02, "mar": 0.05, "mnar": 0.02},
+    "cat_default": {"mcar": 0.08, "mar": 0.12, "mnar": 0.04, "empty_str_rate": 0.10},
+}
+
+DRIFT_PROFILE_MAP: dict[str, dict[str, float | str]] = {
+    "stable": {"kind": "none", "strength": 0.0},
+    "trend": {"kind": "trend", "strength": 1.0},
+    "mild_trend": {"kind": "trend", "strength": 0.55},
+    "seasonal": {"kind": "seasonal", "strength": 0.85},
+}
+
+
+def _window_label(window: str) -> str:
+    mapping = {
+        "7d": "近7天",
+        "30d": "近30天",
+        "90d": "近90天",
+        "180d": "近180天",
+        "12m": "近12个月",
+    }
+    return mapping.get(window, window)
+
+
+def _window_days(window: str) -> int:
+    if window.endswith("d") and window[:-1].isdigit():
+        return int(window[:-1])
+    if window.endswith("m") and window[:-1].isdigit():
+        return int(window[:-1]) * 30
+    return 30
+
+
+def _expand_catalog_series(
+    *,
+    feature_class: Literal["cr", "cons", "traj", "dev", "rule"],
+    entity: str,
+    metric: str,
+    windows: Iterable[str],
+    dtype: Literal["num", "cat", "bool", "str"],
+    desc_template: str,
+    generator_kind: Literal["count", "amount", "rate", "days", "binary", "level", "cat"],
+    risk_direction: Literal["positive", "negative", "mixed", "neutral"],
+    missing_profile: str,
+    drift_profile: str,
+) -> list[FeatureCatalogItem]:
+    return [
+        FeatureCatalogItem(
+            feature_name=f"{feature_class}_{entity}_{metric}_{window}",
+            feature_class=feature_class,
+            dtype=dtype,
+            desc=desc_template.format(window_label=_window_label(window)),
+            entity=entity,
+            metric=metric,
+            window=window,
+            generator_kind=generator_kind,
+            risk_direction=risk_direction,
+            missing_profile=missing_profile,
+            drift_profile=drift_profile,
+        )
+        for window in windows
+    ]
+
+
+def build_default_feature_catalog() -> list[FeatureCatalogItem]:
+    catalog: list[FeatureCatalogItem] = []
+
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="nonbank", metric="apply_cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}非银机构申请次数", generator_kind="count", risk_direction="positive", missing_profile="cr_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="bank", metric="query_org_cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}银行查询机构数", generator_kind="count", risk_direction="positive", missing_profile="cr_default", drift_profile="mild_trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="all", metric="query_cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}征信查询次数", generator_kind="count", risk_direction="positive", missing_profile="cr_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="nonbank", metric="apply_org_cnt", windows=["30d", "90d"], dtype="num", desc_template="{window_label}非银申请机构数", generator_kind="count", risk_direction="positive", missing_profile="cr_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="all", metric="overdue_cnt", windows=["30d", "90d", "12m"], dtype="num", desc_template="{window_label}历史逾期次数", generator_kind="count", risk_direction="positive", missing_profile="cr_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="all", metric="max_od_days", windows=["90d", "12m"], dtype="num", desc_template="{window_label}历史最大逾期天数", generator_kind="days", risk_direction="positive", missing_profile="cr_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="all", metric="credit_amt", windows=["90d", "12m"], dtype="num", desc_template="{window_label}总授信额度", generator_kind="amount", risk_direction="mixed", missing_profile="cr_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="all", metric="used_credit_amt", windows=["90d", "12m"], dtype="num", desc_template="{window_label}已用授信额度", generator_kind="amount", risk_direction="positive", missing_profile="cr_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="all", metric="util_rate", windows=["30d", "90d", "12m"], dtype="num", desc_template="{window_label}授信使用率", generator_kind="rate", risk_direction="positive", missing_profile="cr_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="bank", metric="active_loan_acc_cnt", windows=["90d", "12m"], dtype="num", desc_template="{window_label}银行在贷账户数", generator_kind="count", risk_direction="positive", missing_profile="cr_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="cr", entity="all", metric="loan_acc_cnt", windows=["90d", "12m"], dtype="num", desc_template="{window_label}在贷账户数", generator_kind="count", risk_direction="mixed", missing_profile="cr_default", drift_profile="stable"))
+
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="online", metric="spend_amt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}线上消费金额", generator_kind="amount", risk_direction="mixed", missing_profile="cons_default", drift_profile="seasonal"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="offline", metric="spend_amt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}线下消费金额", generator_kind="amount", risk_direction="mixed", missing_profile="cons_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="all", metric="spend_cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}消费笔数", generator_kind="count", risk_direction="mixed", missing_profile="cons_default", drift_profile="seasonal"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="all", metric="avg_ticket_amt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}客单价", generator_kind="amount", risk_direction="mixed", missing_profile="cons_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="all", metric="spend_cv", windows=["90d", "180d", "12m"], dtype="num", desc_template="{window_label}消费波动系数", generator_kind="rate", risk_direction="positive", missing_profile="cons_default", drift_profile="seasonal"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="all", metric="repay_amt_income_ratio", windows=["90d", "180d", "12m"], dtype="num", desc_template="{window_label}还款金额收入比", generator_kind="rate", risk_direction="positive", missing_profile="cons_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="all", metric="refund_cnt", windows=["30d", "90d"], dtype="num", desc_template="{window_label}退款次数", generator_kind="count", risk_direction="positive", missing_profile="cons_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="installment", metric="order_cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}分期订单数", generator_kind="count", risk_direction="positive", missing_profile="cons_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="merchant", metric="type_level", windows=["30d", "90d"], dtype="cat", desc_template="{window_label}高风险商户类型等级", generator_kind="level", risk_direction="positive", missing_profile="cat_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="cons", entity="high_risk_merchant", metric="share", windows=["30d", "90d"], dtype="num", desc_template="{window_label}高风险商户消费占比", generator_kind="rate", risk_direction="positive", missing_profile="cons_default", drift_profile="trend"))
+
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="home_city", metric="stay_days", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}常住城市停留天数", generator_kind="days", risk_direction="negative", missing_profile="traj_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="city_switch", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}跨城市切换次数", generator_kind="count", risk_direction="positive", missing_profile="traj_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="all", metric="active_days", windows=["7d", "30d", "90d"], dtype="num", desc_template="{window_label}活跃天数", generator_kind="days", risk_direction="negative", missing_profile="traj_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="night_active", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}夜间活跃次数", generator_kind="count", risk_direction="positive", missing_profile="traj_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="cross_region", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}跨区域活动次数", generator_kind="count", risk_direction="positive", missing_profile="traj_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="stay_city", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}停留城市数", generator_kind="count", risk_direction="mixed", missing_profile="traj_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="weekend_out", metric="cnt", windows=["30d", "90d"], dtype="num", desc_template="{window_label}周末外出次数", generator_kind="count", risk_direction="positive", missing_profile="traj_default", drift_profile="seasonal"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="commute_radius", metric="level", windows=["30d", "90d"], dtype="cat", desc_template="{window_label}通勤半径等级", generator_kind="level", risk_direction="positive", missing_profile="cat_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="home_work_consistency", metric="level", windows=["30d", "90d"], dtype="cat", desc_template="{window_label}居住工作地一致性等级", generator_kind="level", risk_direction="negative", missing_profile="cat_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="traj", entity="night_travel", metric="days", windows=["30d", "90d"], dtype="num", desc_template="{window_label}夜间出行天数", generator_kind="days", risk_direction="positive", missing_profile="traj_default", drift_profile="trend"))
+
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="device_share_pid", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}设备关联申请人数", generator_kind="count", risk_direction="positive", missing_profile="dev_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="device", metric="active_days", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}设备活跃天数", generator_kind="days", risk_direction="negative", missing_profile="dev_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="device_change", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}设备更换次数", generator_kind="count", risk_direction="positive", missing_profile="dev_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="linked_mobile", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}设备关联手机号数", generator_kind="count", risk_direction="positive", missing_profile="dev_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="linked_id", metric="cnt", windows=["30d", "90d"], dtype="num", desc_template="{window_label}设备关联身份证数", generator_kind="count", risk_direction="positive", missing_profile="dev_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="night_login", metric="cnt", windows=["30d", "90d", "180d"], dtype="num", desc_template="{window_label}夜间登录次数", generator_kind="count", risk_direction="positive", missing_profile="dev_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="sim_change", metric="cnt", windows=["30d", "90d"], dtype="num", desc_template="{window_label}SIM卡更换次数", generator_kind="count", risk_direction="positive", missing_profile="dev_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="device_brand", metric="level", windows=["30d", "90d"], dtype="cat", desc_template="{window_label}设备品牌等级", generator_kind="level", risk_direction="mixed", missing_profile="cat_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="os_stability", metric="level", windows=["30d", "90d"], dtype="cat", desc_template="{window_label}系统稳定性等级", generator_kind="level", risk_direction="negative", missing_profile="cat_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="dev", entity="rooted", metric="hit", windows=["30d", "90d"], dtype="bool", desc_template="{window_label}高风险设备命中", generator_kind="binary", risk_direction="positive", missing_profile="dev_default", drift_profile="stable"))
+
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="blacklist", metric="hit", windows=["30d", "90d", "7d"], dtype="bool", desc_template="{window_label}黑名单命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="multi_apply", metric="hit", windows=["30d", "7d", "90d"], dtype="bool", desc_template="{window_label}多头申请命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="id_inconsistent", metric="hit", windows=["30d", "90d"], dtype="bool", desc_template="{window_label}身份证信息不一致命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="mobile_inconsistent", metric="hit", windows=["30d", "90d"], dtype="bool", desc_template="{window_label}手机号信息不一致命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="device_risk", metric="hit", windows=["30d", "90d"], dtype="bool", desc_template="{window_label}设备风险命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="address_risk", metric="hit", windows=["30d", "90d"], dtype="bool", desc_template="{window_label}地址风险命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="fraud_cluster", metric="hit", windows=["30d", "90d"], dtype="bool", desc_template="{window_label}团伙欺诈命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="court_execute", metric="hit", windows=["30d", "90d"], dtype="bool", desc_template="{window_label}被执行人命中", generator_kind="binary", risk_direction="positive", missing_profile="rule_default", drift_profile="stable"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="complaint", metric="cnt", windows=["30d", "90d"], dtype="num", desc_template="{window_label}投诉次数", generator_kind="count", risk_direction="positive", missing_profile="rule_default", drift_profile="trend"))
+    catalog.extend(_expand_catalog_series(feature_class="rule", entity="rule_score", metric="level", windows=["30d", "90d"], dtype="cat", desc_template="{window_label}规则评分等级", generator_kind="level", risk_direction="positive", missing_profile="cat_default", drift_profile="trend"))
+
+    names = [item.feature_name for item in catalog]
+    if len(set(names)) != len(names):  # pragma: no cover
+        raise AssertionError("feature catalog names must be unique")
+    return catalog
+
+
+def select_catalog_items(catalog: list[FeatureCatalogItem], n_features: int) -> list[FeatureCatalogItem]:
+    if n_features <= 0:
+        return []
+
+    buckets = {feature_class: [item for item in catalog if item.feature_class == feature_class] for feature_class in CATALOG_CLASS_ORDER}
+    total = sum(len(items) for items in buckets.values())
+    if n_features > total:
+        raise ValueError(f"n_features={n_features} exceeds catalog size {total}")
+
+    selected: list[FeatureCatalogItem] = []
+    cursors = {feature_class: 0 for feature_class in CATALOG_CLASS_ORDER}
+    while len(selected) < n_features:
+        progressed = False
+        for feature_class in CATALOG_CLASS_ORDER:
+            items = buckets[feature_class]
+            idx = cursors[feature_class]
+            if idx >= len(items) or len(selected) >= n_features:
+                continue
+            selected.append(items[idx])
+            cursors[feature_class] += 1
+            progressed = True
+        if not progressed:  # pragma: no cover
+            break
+    if len(selected) != n_features:  # pragma: no cover
+        raise AssertionError("failed to select requested number of catalog items")
+    return selected
+
+
 def build_default_feature_specs(n_features: int) -> list[FeatureSpec]:
+    if n_features <= 0:
+        return []
+
+    items = select_catalog_items(build_default_feature_catalog(), n_features)
+    specs = [
+        FeatureSpec(
+            feature_name=item.feature_name,
+            feature_class=item.feature_class,
+            dtype=item.dtype,
+            desc=item.desc,
+            gen={
+                "kind": item.generator_kind,
+                "generator_kind": item.generator_kind,
+                "risk_direction": item.risk_direction,
+                "missing_profile": item.missing_profile,
+                "drift": item.drift_profile,
+                "drift_profile": item.drift_profile,
+                "entity": item.entity,
+                "metric": item.metric,
+                "window": item.window,
+            },
+        )
+        for item in items
+    ]
+    names = [s.feature_name for s in specs]
+    if len(set(names)) != len(names):  # pragma: no cover
+        raise AssertionError("feature_name must be unique")
+    return specs
+
+
+def _legacy_build_default_feature_specs(n_features: int) -> list[FeatureSpec]:
     """
     功能描述:
     - 构造一组默认 FeatureSpec（覆盖 cr/cons/traj/dev/rule，多 dtype）。
@@ -572,7 +782,238 @@ def _drift_component(month_idx: np.ndarray, drift: str) -> np.ndarray:
     return np.zeros_like(month_idx, dtype=float)
 
 
+def _missing_profile_for(spec: FeatureSpec) -> dict[str, float]:
+    fallback = "cat_default" if spec.dtype in ("cat", "str") else "cr_default"
+    profile_name = str(spec.gen.get("missing_profile", fallback))
+    profile = dict(MISSING_PROFILE_MAP.get(profile_name, MISSING_PROFILE_MAP[fallback]))
+    if spec.dtype in ("cat", "str"):
+        profile.setdefault("empty_str_rate", 0.10)
+    return profile
+
+
+def _drift_signal_for(month_idx: np.ndarray, drift_profile: str, drift_strength: float) -> np.ndarray:
+    profile = DRIFT_PROFILE_MAP.get(drift_profile, DRIFT_PROFILE_MAP["stable"])
+    kind = str(profile.get("kind", "none"))
+    strength = float(profile.get("strength", 0.0))
+    return _drift_component(month_idx, kind) * float(drift_strength) * strength
+
+
+def _apply_risk_direction(risk_score: np.ndarray, risk_direction: str) -> np.ndarray:
+    centered = risk_score - 0.5
+    if risk_direction == "positive":
+        directed = 0.5 + 1.15 * centered
+    elif risk_direction == "negative":
+        directed = 0.5 - 1.15 * centered
+    elif risk_direction == "mixed":
+        directed = 0.5 + 0.30 * centered + 0.05 * np.sin(risk_score * 2.0 * math.pi)
+    else:
+        directed = 0.5 + 0.08 * centered
+    return np.clip(directed, 0.0, 1.0)
+
+
+def _base_scale_for_metric(metric: str, generator_kind: str) -> float:
+    if generator_kind == "amount":
+        if "credit" in metric:
+            return 45_000.0
+        if "ticket" in metric:
+            return 220.0
+        return 2_400.0
+    if generator_kind == "count":
+        if "query" in metric:
+            return 2.6
+        if "apply" in metric:
+            return 2.2
+        if "overdue" in metric:
+            return 0.8
+        if "complaint" in metric:
+            return 0.4
+        return 1.4
+    return 1.0
+
+
+def _categorical_vocab(spec: FeatureSpec) -> list[str]:
+    metric = str(spec.gen.get("metric", ""))
+    entity = str(spec.gen.get("entity", ""))
+    if metric == "type_level":
+        return ["餐饮", "出行", "电商", "游戏"]
+    if entity == "device_brand":
+        return ["旗舰", "主流", "入门", "其他"]
+    if entity == "os_stability":
+        return ["不稳定", "一般", "稳定", "很稳定"]
+    if entity == "rule_score":
+        return ["L1", "L2", "L3", "L4"]
+    return ["低", "中", "高", "很高"]
+
+
+def _generate_count_feature(
+    rng: np.random.Generator,
+    spec: FeatureSpec,
+    directed_score: np.ndarray,
+    drift_signal: np.ndarray,
+) -> np.ndarray:
+    base_scale = _base_scale_for_metric(str(spec.gen.get("metric", "")), "count")
+    lam = base_scale * (0.35 + 2.40 * directed_score) * np.exp(0.18 * drift_signal)
+    lam = np.clip(lam, 0.02, 40.0)
+    vals = rng.poisson(lam).astype(np.float64)
+    zero_prob = np.clip(0.82 - 0.55 * directed_score, 0.05, 0.92)
+    vals[rng.random(vals.size) < zero_prob] = 0.0
+    return vals
+
+
+def _generate_amount_feature(
+    rng: np.random.Generator,
+    spec: FeatureSpec,
+    directed_score: np.ndarray,
+    drift_signal: np.ndarray,
+) -> np.ndarray:
+    base_scale = _base_scale_for_metric(str(spec.gen.get("metric", "")), "amount")
+    mu = math.log(base_scale) + 0.95 * (directed_score - 0.5) + 0.20 * drift_signal
+    noise = rng.normal(0.0, 0.45, size=directed_score.size)
+    vals = np.exp(mu + noise)
+    return np.clip(vals, 0.0, None).astype(np.float64)
+
+
+def _generate_rate_feature(
+    rng: np.random.Generator,
+    directed_score: np.ndarray,
+    drift_signal: np.ndarray,
+) -> np.ndarray:
+    logit = -0.2 + 3.1 * (directed_score - 0.5) + 0.85 * drift_signal + rng.normal(0.0, 0.30, size=directed_score.size)
+    return sigmoid(logit).astype(np.float64)
+
+
+def _generate_days_feature(
+    rng: np.random.Generator,
+    spec: FeatureSpec,
+    directed_score: np.ndarray,
+    drift_signal: np.ndarray,
+) -> np.ndarray:
+    max_days = max(1, _window_days(str(spec.gen.get("window", "30d"))))
+    center = max_days * (0.12 + 0.72 * directed_score) + max_days * 0.08 * drift_signal
+    noise = rng.normal(0.0, max(1.0, max_days * 0.08), size=directed_score.size)
+    vals = np.rint(center + noise)
+    return np.clip(vals, 0, max_days).astype(np.float64)
+
+
+def _generate_binary_feature(
+    rng: np.random.Generator,
+    directed_score: np.ndarray,
+    drift_signal: np.ndarray,
+) -> np.ndarray:
+    prob = np.clip(0.03 + 0.78 * directed_score + 0.08 * drift_signal, 0.01, 0.99)
+    return (rng.random(directed_score.size) < prob).astype(np.float64)
+
+
+def _generate_level_feature(
+    spec: FeatureSpec,
+    directed_score: np.ndarray,
+    drift_signal: np.ndarray,
+) -> np.ndarray:
+    vocab = np.array(_categorical_vocab(spec), dtype=object)
+    score = np.clip(directed_score + 0.10 * drift_signal, 0.0, 1.0)
+    idx = np.clip(np.floor(score * len(vocab)).astype(int), 0, len(vocab) - 1)
+    return vocab[idx]
+
+
 def generate_x_df(
+    pl,
+    seed: int,
+    base_keys: Any,
+    feature_specs: list[FeatureSpec],
+    drift_strength: float,
+) -> Any:
+    if base_keys.height == 0:
+        return base_keys
+
+    n = int(base_keys.height)
+    rng = np.random.default_rng(int(seed))
+
+    month_idx = base_keys.get_column("month_idx").to_numpy()
+    trend = _drift_component(month_idx, "trend")
+    seasonal = _drift_component(month_idx, "seasonal")
+
+    risk_base_raw = rng.normal(0.0, 1.0, size=n)
+    risk_month = 0.7 * trend + 0.4 * seasonal
+    risk_score = sigmoid(risk_base_raw + risk_month)
+    risk_base_score = sigmoid(risk_base_raw)
+
+    cov_base_raw = rng.normal(0.0, 1.0, size=n) - 0.6 * (risk_base_score - 0.5)
+    coverage_score = sigmoid(cov_base_raw)
+
+    x_df = base_keys.with_columns(
+        [
+            pl.Series("risk_score", risk_score.astype(np.float64)),
+            pl.Series("coverage_score", coverage_score.astype(np.float64)),
+        ]
+    )
+
+    feature_series: list[Any] = []
+    for spec in feature_specs:
+        kind = str(spec.gen.get("generator_kind", spec.gen.get("kind", "amount")))
+        drift_profile = str(spec.gen.get("drift_profile", spec.gen.get("drift", "stable")))
+        risk_direction = str(spec.gen.get("risk_direction", "neutral"))
+        missing = _missing_profile_for(spec)
+        mcar = float(missing.get("mcar", 0.05))
+        mar = float(missing.get("mar", 0.0))
+        mnar = float(missing.get("mnar", 0.0))
+        empty_str_rate = float(missing.get("empty_str_rate", 0.0))
+
+        drift_sig = _drift_signal_for(month_idx, drift_profile, drift_strength)
+        risk_for_feature = risk_score if np.any(np.abs(drift_sig) > 1e-12) else risk_base_score
+        directed_score = _apply_risk_direction(risk_for_feature, risk_direction)
+
+        p_miss = np.clip(mcar + mar * (1.0 - coverage_score) + mnar * risk_for_feature, 0.0, 0.95)
+        miss_mask = rng.random(n) < p_miss
+
+        if kind == "count":
+            vals = _generate_count_feature(rng, spec, directed_score, drift_sig)
+            vals[miss_mask] = np.nan
+            feature_series.append(pl.Series(spec.feature_name, vals).fill_nan(None))
+            continue
+
+        if kind == "amount":
+            vals = _generate_amount_feature(rng, spec, directed_score, drift_sig)
+            vals[miss_mask] = np.nan
+            feature_series.append(pl.Series(spec.feature_name, vals).fill_nan(None))
+            continue
+
+        if kind == "rate":
+            vals = _generate_rate_feature(rng, directed_score, drift_sig)
+            vals[miss_mask] = np.nan
+            feature_series.append(pl.Series(spec.feature_name, vals).fill_nan(None))
+            continue
+
+        if kind == "days":
+            vals = _generate_days_feature(rng, spec, directed_score, drift_sig)
+            vals[miss_mask] = np.nan
+            feature_series.append(pl.Series(spec.feature_name, vals).fill_nan(None))
+            continue
+
+        if kind == "binary":
+            vals = _generate_binary_feature(rng, directed_score, drift_sig)
+            vals[miss_mask] = np.nan
+            feature_series.append(pl.Series(spec.feature_name, vals).fill_nan(None).cast(pl.Int8))
+            continue
+
+        if kind in {"level", "cat"}:
+            out = _generate_level_feature(spec, directed_score, drift_sig).astype(object)
+            if empty_str_rate > 0:
+                empty_mask = miss_mask & (rng.random(n) < empty_str_rate)
+                out[empty_mask] = ""
+                out[miss_mask & ~empty_mask] = None
+            else:
+                out[miss_mask] = None
+            feature_series.append(pl.Series(spec.feature_name, out.tolist()))
+            continue
+
+        vals = _generate_amount_feature(rng, spec, directed_score, drift_sig)
+        vals[miss_mask] = np.nan
+        feature_series.append(pl.Series(spec.feature_name, vals).fill_nan(None))
+
+    return x_df.hstack(feature_series)
+
+
+def _legacy_generate_x_df(
     pl,
     seed: int,
     base_keys: Any,
@@ -1153,8 +1594,16 @@ def validate_demo_data(
     # hit 口径：y join x_hit（未 join 视为 0）
     if feature_specs is not None:
         feature_cols = [s.feature_name for s in feature_specs if s.feature_name in x_df.columns]
-        drift_cols = [s.feature_name for s in feature_specs if str(s.gen.get("drift", "none")) != "none"]
-        stable_cols = [s.feature_name for s in feature_specs if str(s.gen.get("drift", "none")) == "none"]
+        drift_cols = [
+            s.feature_name
+            for s in feature_specs
+            if str(s.gen.get("drift_profile", s.gen.get("drift", "stable"))) != "stable"
+        ]
+        stable_cols = [
+            s.feature_name
+            for s in feature_specs
+            if str(s.gen.get("drift_profile", s.gen.get("drift", "stable"))) == "stable"
+        ]
     else:
         feature_cols = [c for c in (x_dict_cols or []) if c in x_df.columns]
         drift_cols = []
@@ -1286,12 +1735,12 @@ def build_demo_meta(
     drift_cols = [
         s.feature_name
         for s in feature_specs
-        if s.dtype in ("num", "bool") and str(s.gen.get("drift", "none")) != "none"
+        if s.dtype in ("num", "bool") and str(s.gen.get("drift_profile", s.gen.get("drift", "stable"))) != "stable"
     ]
     stable_cols = [
         s.feature_name
         for s in feature_specs
-        if s.dtype in ("num", "bool") and str(s.gen.get("drift", "none")) == "none"
+        if s.dtype in ("num", "bool") and str(s.gen.get("drift_profile", s.gen.get("drift", "stable"))) == "stable"
     ]
 
     psi_rows: list[dict[str, Any]] = []
@@ -1347,7 +1796,7 @@ def build_demo_meta(
             .to_dicts()
         ),
         "contract_ref": "docs/contracts/Y_X_Xdict_contract.md",
-        "design_ref": "docs/plans/2026-02-23-demo-data-design.md",
+        "design_ref": "docs/plans/2026-03-09-x-feature-semantic-catalog-design.md",
         "generated_at": None,
     }
     return meta

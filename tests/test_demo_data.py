@@ -32,6 +32,60 @@ def test_feature_spec_and_x_dict_schema():
     assert x_dict.height == 20
 
 
+def test_feature_catalog_item_min_fields():
+    from demo_data import FeatureCatalogItem
+
+    item = FeatureCatalogItem(
+        feature_name="cr_nonbank_apply_cnt_30d",
+        feature_class="cr",
+        dtype="num",
+        desc="近30天非银机构申请次数",
+        entity="nonbank",
+        metric="apply_cnt",
+        window="30d",
+        generator_kind="count",
+        risk_direction="positive",
+        missing_profile="cr_default",
+        drift_profile="trend",
+    )
+    assert item.feature_name == "cr_nonbank_apply_cnt_30d"
+
+
+def test_build_default_feature_catalog_has_all_five_groups():
+    from demo_data import build_default_feature_catalog
+
+    catalog = build_default_feature_catalog()
+    classes = {item.feature_class for item in catalog}
+    assert classes == {"cr", "cons", "traj", "dev", "rule"}
+    assert "cr_nonbank_apply_cnt_30d" in {item.feature_name for item in catalog}
+    assert "rule_blacklist_hit_30d" in {item.feature_name for item in catalog}
+
+
+def test_build_default_feature_specs_uses_business_names_and_balanced_groups():
+    from demo_data import build_default_feature_specs
+
+    specs = build_default_feature_specs(n_features=15)
+    names = [s.feature_name for s in specs]
+    classes = [s.feature_class for s in specs]
+
+    assert all("_00" not in name for name in names)
+    assert len(set(classes)) == 5
+    assert max(classes.count(c) for c in set(classes)) - min(classes.count(c) for c in set(classes)) <= 1
+
+
+def test_x_dict_desc_is_specific_business_text():
+    from demo_data import build_default_feature_specs, require_polars, specs_to_x_dict_df
+
+    pl = require_polars()
+    specs = build_default_feature_specs(n_features=20)
+    x_dict = specs_to_x_dict_df(specs, pl=pl)
+
+    descs = x_dict.get_column("desc").to_list()
+    assert all("特征" not in d for d in descs)
+    assert all("变量" not in d for d in descs)
+    assert any("近30天" in d for d in descs)
+
+
 def test_build_base_keys_unique():
     from demo_data import build_base_keys, require_polars
 
@@ -55,6 +109,46 @@ def test_generate_x_has_expected_feature_columns():
     x = generate_x_df(pl=pl, seed=1, base_keys=keys, feature_specs=specs, drift_strength=0.6)
     assert x.height == keys.height
     assert set(s.feature_name for s in specs).issubset(set(x.columns))
+
+
+def test_count_feature_values_are_non_negative():
+    from demo_data import build_base_keys, build_default_feature_specs, generate_x_df, require_polars
+
+    pl = require_polars()
+    specs = [s for s in build_default_feature_specs(n_features=40) if s.gen["generator_kind"] == "count"][:3]
+    keys = build_base_keys(pl=pl, seed=1, n_x=300, start_dt=20240301, months=24)
+    x = generate_x_df(pl=pl, seed=1, base_keys=keys, feature_specs=specs, drift_strength=0.6)
+    for spec in specs:
+        vals = [v for v in x.get_column(spec.feature_name).to_list() if v is not None]
+        assert min(vals) >= 0
+
+
+def test_positive_and_negative_direction_features_follow_risk_order():
+    from demo_data import build_base_keys, build_default_feature_specs, generate_x_df, require_polars
+
+    pl = require_polars()
+    specs = build_default_feature_specs(n_features=60)
+    keys = build_base_keys(pl=pl, seed=11, n_x=2000, start_dt=20240301, months=24)
+    x = generate_x_df(pl=pl, seed=11, base_keys=keys, feature_specs=specs, drift_strength=0.6)
+
+    hi = x.filter(pl.col("risk_score") >= 0.8)
+    lo = x.filter(pl.col("risk_score") <= 0.2)
+
+    assert hi.get_column("cr_nonbank_apply_cnt_30d").mean() > lo.get_column("cr_nonbank_apply_cnt_30d").mean()
+    assert hi.get_column("traj_home_city_stay_days_30d").mean() < lo.get_column("traj_home_city_stay_days_30d").mean()
+
+
+def test_drift_profile_changes_monthly_distribution_for_trend_feature():
+    from demo_data import build_base_keys, build_default_feature_specs, generate_x_df, require_polars
+
+    pl = require_polars()
+    specs = build_default_feature_specs(n_features=80)
+    keys = build_base_keys(pl=pl, seed=5, n_x=3000, start_dt=20240301, months=24)
+    x = generate_x_df(pl=pl, seed=5, base_keys=keys, feature_specs=specs, drift_strength=0.8)
+
+    early = x.filter(pl.col("month_idx") <= 2).get_column("cr_nonbank_apply_cnt_30d").mean()
+    late = x.filter(pl.col("month_idx") >= 20).get_column("cr_nonbank_apply_cnt_30d").mean()
+    assert abs(late - early) > 0.05
 
 
 def test_compute_hit_any_non_null():
@@ -124,6 +218,26 @@ def test_validate_demo_data_passes_small():
     keys = build_base_keys(pl=pl, seed=7, n_x=3000, start_dt=20240301, months=24)
     x = generate_x_df(pl=pl, seed=7, base_keys=keys, feature_specs=specs, drift_strength=0.8)
     y = generate_y_df(pl=pl, seed=7, x_df=x, sources=sources, max_sources_per_x=3, reject_rate=0.08)
+
+    validate_demo_data(pl=pl, x_df=x, y_df=y, feature_specs=specs)
+
+
+def test_validate_demo_data_accepts_semantic_feature_specs():
+    from demo_data import (
+        build_base_keys,
+        build_default_feature_specs,
+        build_default_source_specs,
+        generate_x_df,
+        generate_y_df,
+        require_polars,
+        validate_demo_data,
+    )
+
+    pl = require_polars()
+    specs = build_default_feature_specs(n_features=50)
+    keys = build_base_keys(pl=pl, seed=13, n_x=1500, start_dt=20240301, months=24)
+    x = generate_x_df(pl=pl, seed=13, base_keys=keys, feature_specs=specs, drift_strength=0.7)
+    y = generate_y_df(pl=pl, seed=13, x_df=x, sources=build_default_source_specs(), max_sources_per_x=3, reject_rate=0.08)
 
     validate_demo_data(pl=pl, x_df=x, y_df=y, feature_specs=specs)
 

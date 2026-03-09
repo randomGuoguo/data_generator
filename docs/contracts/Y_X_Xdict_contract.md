@@ -98,4 +98,11 @@
 - 函数式优先：尽量不读写外部文件，不依赖全局状态（必要 I/O 作为显式参数）
 - 函数签名显式传列名：`df, x_cols, target_col, weight_col, ...`
 - 任何业务口径（比如 `target=-2` 怎么处理）写在函数 docstring 的「关键规则」段
+## Semantic X Feature Naming Addendum
+
+- `x.csv` 中的特征列应使用业务语义命名，推荐格式：`{feature_class}_{entity}_{metric}_{window}`。
+- 推荐示例：`cr_nonbank_apply_cnt_30d`、`cons_online_spend_amt_30d`、`traj_home_city_stay_days_30d`、`dev_device_share_pid_cnt_90d`、`rule_blacklist_hit_30d`。
+- 不应再使用 `_001/_002/...` 这类编号型占位命名。
+- `x_dict.csv.desc` 必须写具体中文业务含义，例如“近30天非银机构申请次数”，不能只写“特征”“变量”等泛化描述。
+- `--n-features` 的含义是从语义特征目录中按 `cr/cons/traj/dev/rule` 五组做均衡轮转选择。
 
