@@ -10,14 +10,12 @@
 - 读取`coding_style.md`明确编程规范
 - 读取`docs\contracts\Y_X_Xdict_contract.md`明确当前XY数据规范
 - 读取`docs\diary\2026-02-27_context.md`明确上一次已经完成的任务
-- 读取`plans\`下三个md文件，明确之前的设计方案和执行步骤
+- 读取`plans\`下md文件，明确之前的设计方案和执行步骤
 - 读取`demo_data.py`，明确当前数据生成器的具体实现
 
 ## 3.todo list
 - 对于X数据，希望变量名称是具体的，而非“征信计数类特征1”这种无明确含义的变量
 - 对于Y数据，希望sample_flag列包含dpd/fpd信息，同时还包含账期信息，类似mob3_dpd30
-
-
 
 
 ## 4. 2026-03-09 status update
